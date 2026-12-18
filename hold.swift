@@ -23,6 +23,26 @@ func logLine(_ s: String) {
     }
 }
 
+/// 只负责把文字在自身 bounds 里水平+垂直居中画出来（NSTextField 做不到精确居中）
+final class HintView: NSView {
+    var text: String = ""
+    var font: NSFont = .systemFont(ofSize: 15, weight: .medium)
+
+    override func draw(_ dirtyRect: NSRect) {
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: font,
+            .foregroundColor: NSColor.white,
+        ]
+        let str = NSAttributedString(string: text, attributes: attrs)
+        let size = str.size()
+        let rect = NSRect(x: (bounds.width - size.width) / 2,
+                          y: (bounds.height - size.height) / 2,
+                          width: size.width,
+                          height: size.height)
+        str.draw(in: rect)
+    }
+}
+
 final class QuitGuard: NSObject, NSApplicationDelegate {
     enum Mode: String {
         case block   // ⌘Q 完全无效
@@ -34,7 +54,10 @@ final class QuitGuard: NSObject, NSApplicationDelegate {
     var hotKeyRef: EventHotKeyRef?
     var lastPress: Date?
     var hintPanel: NSPanel?
+    var hideWorkItem: DispatchWorkItem?
     let confirmWindow: TimeInterval = 1.2
+    var hintDuration: TimeInterval = 1.1
+    var showHintEnabled = (UserDefaults.standard.object(forKey: "showHint") as? Bool) ?? true
     var mode: Mode = Mode(rawValue: UserDefaults.standard.string(forKey: "mode") ?? "") ?? .block
     var modeItems: [NSMenuItem] = []
 
@@ -65,6 +88,10 @@ final class QuitGuard: NSObject, NSApplicationDelegate {
             menu.addItem(it)
         }
         menu.addItem(.separator())
+        let hintToggle = NSMenuItem(title: "显示提示", action: #selector(toggleShowHint(_:)), keyEquivalent: "")
+        hintToggle.target = self
+        hintToggle.state = showHintEnabled ? .on : .off
+        menu.addItem(hintToggle)
         let login = NSMenuItem(title: "开机自启", action: #selector(toggleLoginItem), keyEquivalent: "")
         login.target = self
         login.state = SMAppService.mainApp.status == .enabled ? .on : .off
@@ -83,6 +110,14 @@ final class QuitGuard: NSObject, NSApplicationDelegate {
         for it in modeItems { it.state = ((it.representedObject as? String) == raw) ? .on : .off }
         logLine("mode -> \(raw)")
         applyMode()
+    }
+
+    @objc func toggleShowHint(_ sender: NSMenuItem) {
+        showHintEnabled.toggle()
+        UserDefaults.standard.set(showHintEnabled, forKey: "showHint")
+        sender.state = showHintEnabled ? .on : .off
+        logLine("showHint -> \(showHintEnabled)")
+        if !showHintEnabled { hideHint() }
     }
 
     func applyMode() {
@@ -167,8 +202,17 @@ final class QuitGuard: NSObject, NSApplicationDelegate {
     }
 
     func showHint(_ text: String) {
+        guard showHintEnabled else { return }
         hideHint()
-        let panel = NSPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel],
+
+        let font = NSFont.systemFont(ofSize: 15, weight: .medium)
+        let textSize = (text as NSString).size(withAttributes: [.font: font])
+        let padX: CGFloat = 18, padY: CGFloat = 9
+        let w = ceil(textSize.width) + padX * 2
+        let h = ceil(textSize.height) + padY * 2
+
+        let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: w, height: h),
+                            styleMask: [.borderless, .nonactivatingPanel],
                             backing: .buffered, defer: false)
         panel.level = .statusBar
         panel.isOpaque = false
@@ -177,19 +221,15 @@ final class QuitGuard: NSObject, NSApplicationDelegate {
         panel.hasShadow = true
         panel.collectionBehavior = [.canJoinAllSpaces, .transient, .ignoresCycle]
 
-        let label = NSTextField(labelWithString: text)
-        label.font = .systemFont(ofSize: 15, weight: .medium)
-        label.textColor = .white
-        label.alignment = .center
-        let w = label.intrinsicContentSize.width + 36
-        let h: CGFloat = 34
-        label.frame = NSRect(x: 0, y: 0, width: w, height: h)
-
         let container = NSView(frame: NSRect(x: 0, y: 0, width: w, height: h))
         container.wantsLayer = true
-        container.layer?.backgroundColor = NSColor.black.withAlphaComponent(0.78).cgColor
+        container.layer?.backgroundColor = NSColor.black.withAlphaComponent(0.8).cgColor
         container.layer?.cornerRadius = 10
-        container.addSubview(label)
+
+        let view = HintView(frame: container.bounds)
+        view.text = text
+        view.font = font
+        container.addSubview(view)
         panel.contentView = container
 
         let screen = NSScreen.main?.visibleFrame ?? .zero
@@ -201,9 +241,15 @@ final class QuitGuard: NSObject, NSApplicationDelegate {
             panel.animator().alphaValue = 1
         }
         hintPanel = panel
+
+        let item = DispatchWorkItem { [weak self] in self?.hideHint() }
+        hideWorkItem = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + hintDuration, execute: item)
     }
 
     func hideHint() {
+        hideWorkItem?.cancel()
+        hideWorkItem = nil
         hintPanel?.orderOut(nil)
         hintPanel = nil
     }
@@ -212,4 +258,12 @@ final class QuitGuard: NSObject, NSApplicationDelegate {
 let app = NSApplication.shared
 let guardApp = QuitGuard()
 app.delegate = guardApp
+
+if CommandLine.arguments.contains("--demo") {
+    DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) {
+        guardApp.hintDuration = 12
+        guardApp.showHint("⌘Q 已被屏蔽")
+    }
+}
+
 app.run()
