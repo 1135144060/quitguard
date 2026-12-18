@@ -2,10 +2,9 @@ import AppKit
 import Carbon.HIToolbox
 import ServiceManagement
 
-// ⌘Q 防误触：用 Carbon 全局热键抢占 ⌘Q（不需要辅助功能权限），
-// 连按两次（1.2 秒内）才真正退出当前最前面的 App。
-// 相关研究发现：RegisterEventHotKey 只发 “按下” 事件，不发 “松开”，
-// 所以做不了“长按”，改用“双击确认”。
+// ⌘Q 防误触：用 Carbon 全局热键抢占 ⌘Q（不需要辅助功能权限）。
+// 三种模式：完全屏蔽 / 连按两次才退出 / 关闭防护。
+// 菜单栏图标可以隐藏，隐藏后双击 App 打开设置窗口。
 
 let logPath = "/tmp/quitguard.log"
 
@@ -23,7 +22,7 @@ func logLine(_ s: String) {
     }
 }
 
-/// 只负责把文字在自身 bounds 里水平+垂直居中画出来（NSTextField 做不到精确居中）
+/// 在自身 bounds 里水平 + 垂直居中绘制文字（NSTextField 做不到精确居中）
 final class HintView: NSView {
     var text: String = ""
     var font: NSFont = .systemFont(ofSize: 15, weight: .medium)
@@ -50,6 +49,8 @@ final class QuitGuard: NSObject, NSApplicationDelegate {
         case off     // 原生行为
     }
 
+    // MARK: - 状态
+
     var statusItem: NSStatusItem?
     var hotKeyRef: EventHotKeyRef?
     var lastPress: Date?
@@ -57,26 +58,53 @@ final class QuitGuard: NSObject, NSApplicationDelegate {
     var hideWorkItem: DispatchWorkItem?
     let confirmWindow: TimeInterval = 1.2
     var hintDuration: TimeInterval = 1.1
-    var showHintEnabled = (UserDefaults.standard.object(forKey: "showHint") as? Bool) ?? true
+
     var mode: Mode = Mode(rawValue: UserDefaults.standard.string(forKey: "mode") ?? "") ?? .block
+    var showHintEnabled = (UserDefaults.standard.object(forKey: "showHint") as? Bool) ?? true
+    var hideStatusBarIcon = (UserDefaults.standard.object(forKey: "hideStatusBarIcon") as? Bool) ?? false
+
     var modeItems: [NSMenuItem] = []
+    var settingsWindow: NSWindow?
+    var modeSegment: NSSegmentedControl?
+    var hintSwitch: NSSwitch?
+    var hideSwitch: NSSwitch?
+    var loginSwitch: NSSwitch?
+
+    // MARK: - 生命周期
 
     func applicationDidFinishLaunching(_ n: Notification) {
-        logLine("launch pid=\(ProcessInfo.processInfo.processIdentifier) mode=\(mode.rawValue)")
+        logLine("launch pid=\(ProcessInfo.processInfo.processIdentifier) mode=\(mode.rawValue) statusItem=\(!hideStatusBarIcon)")
         NSApp.setActivationPolicy(.accessory)
-        setupStatusItem()
-        installHotKey()
+        if !hideStatusBarIcon { buildStatusItem() }
         applyMode()
     }
 
-    func setupStatusItem() {
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        showSettings()
+        return true
+    }
+
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+        false
+    }
+
+    // MARK: - 菜单栏
+
+    func buildStatusItem() {
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         item.button?.title = "⌘Q🛡"
         let menu = NSMenu()
+
+        let settings = NSMenuItem(title: "设置…", action: #selector(showSettings), keyEquivalent: ",")
+        settings.target = self
+        menu.addItem(settings)
+        menu.addItem(.separator())
+
         let header = NSMenuItem(title: "⌘Q 处理方式", action: nil, keyEquivalent: "")
         header.isEnabled = false
         menu.addItem(header)
 
+        modeItems = []
         for (title, m) in [("完全屏蔽（⌘Q 无效）", Mode.block),
                            ("连按两次才退出", Mode.double),
                            ("关闭防护（原生退出）", Mode.off)] {
@@ -87,37 +115,47 @@ final class QuitGuard: NSObject, NSApplicationDelegate {
             modeItems.append(it)
             menu.addItem(it)
         }
+
         menu.addItem(.separator())
-        let hintToggle = NSMenuItem(title: "显示提示", action: #selector(toggleShowHint(_:)), keyEquivalent: "")
-        hintToggle.target = self
-        hintToggle.state = showHintEnabled ? .on : .off
-        menu.addItem(hintToggle)
-        let login = NSMenuItem(title: "开机自启", action: #selector(toggleLoginItem), keyEquivalent: "")
-        login.target = self
-        login.state = SMAppService.mainApp.status == .enabled ? .on : .off
-        menu.addItem(login)
-        menu.addItem(.separator())
-        menu.addItem(NSMenuItem(title: "退出 QuitGuard", action: #selector(quitSelf), keyEquivalent: ""))
-        menu.items.last?.target = self
+        let quit = NSMenuItem(title: "退出 QuitGuard", action: #selector(quitSelf), keyEquivalent: "")
+        quit.target = self
+        menu.addItem(quit)
+
         item.menu = menu
         statusItem = item
     }
 
-    @objc func selectMode(_ sender: NSMenuItem) {
-        guard let raw = sender.representedObject as? String, let m = Mode(rawValue: raw) else { return }
-        mode = m
-        UserDefaults.standard.set(m.rawValue, forKey: "mode")
-        for it in modeItems { it.state = ((it.representedObject as? String) == raw) ? .on : .off }
-        logLine("mode -> \(raw)")
-        applyMode()
+    func applyStatusBarVisibility() {
+        if hideStatusBarIcon {
+            if let item = statusItem {
+                NSStatusBar.system.removeStatusItem(item)
+                statusItem = nil
+            }
+        } else if statusItem == nil {
+            buildStatusItem()
+        }
+        logLine("hideStatusBarIcon -> \(hideStatusBarIcon), item=\(statusItem != nil)")
     }
 
-    @objc func toggleShowHint(_ sender: NSMenuItem) {
-        showHintEnabled.toggle()
-        UserDefaults.standard.set(showHintEnabled, forKey: "showHint")
-        sender.state = showHintEnabled ? .on : .off
-        logLine("showHint -> \(showHintEnabled)")
-        if !showHintEnabled { hideHint() }
+    @objc func quitSelf() {
+        logLine("quit self")
+        NSApp.terminate(nil)
+    }
+
+    @objc func selectMode(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String, let m = Mode(rawValue: raw) else { return }
+        setMode(m)
+    }
+
+    func setMode(_ m: Mode) {
+        mode = m
+        UserDefaults.standard.set(m.rawValue, forKey: "mode")
+        for it in modeItems {
+            it.state = ((it.representedObject as? String) == m.rawValue) ? .on : .off
+        }
+        modeSegment?.selectedSegment = [Mode.block, .double, .off].firstIndex(of: m) ?? 0
+        logLine("mode -> \(m.rawValue)")
+        applyMode()
     }
 
     func applyMode() {
@@ -133,26 +171,7 @@ final class QuitGuard: NSObject, NSApplicationDelegate {
         }
     }
 
-    @objc func toggleLoginItem(_ sender: NSMenuItem) {
-        do {
-            if SMAppService.mainApp.status == .enabled {
-                try SMAppService.mainApp.unregister()
-                sender.state = .off
-                logLine("login item off")
-            } else {
-                try SMAppService.mainApp.register()
-                sender.state = .on
-                logLine("login item on")
-            }
-        } catch {
-            logLine("login item error: \(error)")
-        }
-    }
-
-    @objc func quitSelf() {
-        logLine("quit self")
-        NSApp.terminate(nil)
-    }
+    // MARK: - 热键
 
     func installHotKey() {
         var spec = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
@@ -185,21 +204,21 @@ final class QuitGuard: NSObject, NSApplicationDelegate {
             DispatchQueue.main.asyncAfter(deadline: .now() + confirmWindow + 0.05) { [weak self] in
                 guard let self, let l = self.lastPress, Date().timeIntervalSince(l) >= self.confirmWindow else { return }
                 self.lastPress = nil
-                self.hideHint()
             }
         }
     }
 
     func quitFrontmost() {
         guard let app = NSWorkspace.shared.frontmostApplication else { return }
-        let me = ProcessInfo.processInfo.processIdentifier
-        if app.processIdentifier == me {
+        if app.processIdentifier == ProcessInfo.processInfo.processIdentifier {
             logLine("frontmost is self, ignore")
             return
         }
         logLine("quit app=\(app.localizedName ?? "?") pid=\(app.processIdentifier)")
         app.terminate()
     }
+
+    // MARK: - 提示
 
     func showHint(_ text: String) {
         guard showHintEnabled else { return }
@@ -233,7 +252,7 @@ final class QuitGuard: NSObject, NSApplicationDelegate {
         panel.contentView = container
 
         let screen = NSScreen.main?.visibleFrame ?? .zero
-        panel.setFrame(NSRect(x: screen.midX - w/2, y: screen.maxY - h - 80, width: w, height: h), display: true)
+        panel.setFrame(NSRect(x: screen.midX - w / 2, y: screen.maxY - h - 80, width: w, height: h), display: true)
         panel.alphaValue = 0
         panel.orderFrontRegardless()
         NSAnimationContext.runAnimationGroup { ctx in
@@ -252,6 +271,140 @@ final class QuitGuard: NSObject, NSApplicationDelegate {
         hideWorkItem = nil
         hintPanel?.orderOut(nil)
         hintPanel = nil
+    }
+
+    // MARK: - 设置窗口
+
+    @objc func showSettings() {
+        logLine("showSettings")
+        if settingsWindow == nil { settingsWindow = buildSettingsWindow() }
+        refreshSettings()
+        NSApp.activate(ignoringOtherApps: true)
+        settingsWindow?.makeKeyAndOrderFront(nil)
+    }
+
+    func refreshSettings() {
+        modeSegment?.selectedSegment = [Mode.block, .double, .off].firstIndex(of: mode) ?? 0
+        hintSwitch?.state = showHintEnabled ? .on : .off
+        hideSwitch?.state = hideStatusBarIcon ? .on : .off
+        loginSwitch?.state = SMAppService.mainApp.status == .enabled ? .on : .off
+    }
+
+    func buildSettingsWindow() -> NSWindow {
+        let win = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 460, height: 300),
+                           styleMask: [.titled, .closable], backing: .buffered, defer: false)
+        win.title = "QuitGuard 设置"
+        win.isReleasedWhenClosed = false
+        win.center()
+        win.level = .normal
+
+        let title = NSTextField(labelWithString: "⌘Q 防误触")
+        title.font = .systemFont(ofSize: 15, weight: .semibold)
+
+        let modeLabel = NSTextField(labelWithString: "处理方式：")
+        let seg = NSSegmentedControl(labels: ["完全屏蔽", "连按两次", "关闭防护"],
+                                     trackingMode: .selectOne, target: self, action: #selector(modeChanged(_:)))
+        seg.segmentStyle = .rounded
+        modeSegment = seg
+
+        let hintLabel = NSTextField(labelWithString: "按键时显示提示：")
+        let hintSw = NSSwitch()
+        hintSw.target = self
+        hintSw.action = #selector(hintChanged(_:))
+        hintSwitch = hintSw
+
+        let hideLabel = NSTextField(labelWithString: "隐藏菜单栏图标：")
+        let hideSw = NSSwitch()
+        hideSw.target = self
+        hideSw.action = #selector(hideChanged(_:))
+        hideSwitch = hideSw
+
+        let loginLabel = NSTextField(labelWithString: "开机自启：")
+        let loginSw = NSSwitch()
+        loginSw.target = self
+        loginSw.action = #selector(loginChanged(_:))
+        loginSwitch = loginSw
+
+        let note = NSTextField(wrappingLabelWithString: "隐藏菜单栏图标后，双击「QuitGuard.app」即可重新打开这个窗口。")
+        note.font = .systemFont(ofSize: 11)
+        note.textColor = .secondaryLabelColor
+
+        let grid = NSGridView(views: [
+            [modeLabel, seg],
+            [hintLabel, hintSw],
+            [hideLabel, hideSw],
+            [loginLabel, loginSw],
+        ])
+        grid.rowSpacing = 14
+        grid.columnSpacing = 12
+        grid.column(at: 0).xPlacement = .trailing
+        grid.column(at: 1).xPlacement = .leading
+        grid.translatesAutoresizingMaskIntoConstraints = false
+        title.translatesAutoresizingMaskIntoConstraints = false
+        note.translatesAutoresizingMaskIntoConstraints = false
+
+        let content = NSView()
+        win.contentView = content
+        content.addSubview(title)
+        content.addSubview(grid)
+        content.addSubview(note)
+
+        NSLayoutConstraint.activate([
+            title.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 24),
+            title.topAnchor.constraint(equalTo: content.topAnchor, constant: 20),
+
+            grid.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 24),
+            grid.topAnchor.constraint(equalTo: title.bottomAnchor, constant: 18),
+
+            note.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 24),
+            note.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -24),
+            note.topAnchor.constraint(equalTo: grid.bottomAnchor, constant: 22),
+            note.bottomAnchor.constraint(lessThanOrEqualTo: content.bottomAnchor, constant: -20),
+        ])
+
+        win.delegate = self
+        refreshSettings()
+        return win
+    }
+
+    @objc func modeChanged(_ sender: NSSegmentedControl) {
+        let modes: [Mode] = [.block, .double, .off]
+        guard sender.selectedSegment >= 0, sender.selectedSegment < modes.count else { return }
+        setMode(modes[sender.selectedSegment])
+    }
+
+    @objc func hintChanged(_ sender: NSSwitch) {
+        showHintEnabled = (sender.state == .on)
+        UserDefaults.standard.set(showHintEnabled, forKey: "showHint")
+        logLine("showHint -> \(showHintEnabled)")
+        if !showHintEnabled { hideHint() }
+    }
+
+    @objc func hideChanged(_ sender: NSSwitch) {
+        hideStatusBarIcon = (sender.state == .on)
+        UserDefaults.standard.set(hideStatusBarIcon, forKey: "hideStatusBarIcon")
+        applyStatusBarVisibility()
+    }
+
+    @objc func loginChanged(_ sender: NSSwitch) {
+        do {
+            if sender.state == .on {
+                try SMAppService.mainApp.register()
+                logLine("login item on")
+            } else {
+                try SMAppService.mainApp.unregister()
+                logLine("login item off")
+            }
+        } catch {
+            logLine("login item error: \(error)")
+            refreshSettings()
+        }
+    }
+}
+
+extension QuitGuard: NSWindowDelegate {
+    func windowWillClose(_ notification: Notification) {
+        logLine("settings window closed")
     }
 }
 
