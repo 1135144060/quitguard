@@ -325,6 +325,9 @@ final class QuitGuard: NSObject, NSApplicationDelegate {
         loginSw.action = #selector(loginChanged(_:))
         loginSwitch = loginSw
 
+        let quitBtn = NSButton(title: "退出 QuitGuard", target: self, action: #selector(quitSelf))
+        quitBtn.bezelStyle = .rounded
+
         let note = NSTextField(wrappingLabelWithString: "隐藏菜单栏图标后，双击「QuitGuard.app」即可重新打开这个窗口。")
         note.font = .systemFont(ofSize: 11)
         note.textColor = .secondaryLabelColor
@@ -348,6 +351,8 @@ final class QuitGuard: NSObject, NSApplicationDelegate {
         content.addSubview(title)
         content.addSubview(grid)
         content.addSubview(note)
+        quitBtn.translatesAutoresizingMaskIntoConstraints = false
+        content.addSubview(quitBtn)
 
         NSLayoutConstraint.activate([
             title.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 24),
@@ -359,7 +364,10 @@ final class QuitGuard: NSObject, NSApplicationDelegate {
             note.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 24),
             note.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -24),
             note.topAnchor.constraint(equalTo: grid.bottomAnchor, constant: 22),
-            note.bottomAnchor.constraint(lessThanOrEqualTo: content.bottomAnchor, constant: -20),
+            note.bottomAnchor.constraint(lessThanOrEqualTo: quitBtn.topAnchor, constant: -12),
+
+            quitBtn.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -24),
+            quitBtn.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -18),
         ])
 
         win.delegate = self
