@@ -1,0 +1,37 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build universal app
+        run: UNIVERSAL=1 ./build.sh
+
+      - name: Verify
+        run: |
+          lipo -info dist/QuitGuard.app/Contents/MacOS/QuitGuard
+          codesign -dv dist/QuitGuard.app 2>&1 | head -5
+
+      - name: Zip
+        run: ditto -c -k --sequesterRsrc --keepParent dist/QuitGuard.app QuitGuard.app.zip
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: QuitGuard-app
+          path: QuitGuard.app.zip
+
+      - name: Release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: QuitGuard.app.zip
+          generate_release_notes: true
