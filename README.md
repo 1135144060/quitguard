@@ -18,9 +18,9 @@
 
 ## 安装
 
-### 方式一：下载（推荐）
+### 方式一：下载现成包（推荐）
 
-到 [Releases](../../releases) 下载 `QuitGuard.app.zip`，解压后拖进 `/Applications`，双击运行。
+到 [Releases](https://github.com/1135144060/quitguard/releases/latest) 下载 `QuitGuard.app.zip`（Apple Silicon + Intel 通用），解压后拖进 `/Applications`，双击运行。
 
 首次运行若提示「无法验证开发者」，在 **系统设置 → 隐私与安全性** 里点「仍要打开」。
 
@@ -29,12 +29,12 @@
 需要 Xcode Command Line Tools（`xcode-select --install`）。
 
 ```bash
-git clone https://github.com/<you>/quitguard.git
+git clone https://github.com/1135144060/quitguard.git
 cd quitguard
 ./install.sh
 ```
 
-`install.sh` 会编译、签名（ad-hoc）、安装到 `~/Applications` 并启动。
+`install.sh` 会编译（`UNIVERSAL=1` 出双架构）、ad-hoc 签名、安装到 `~/Applications` 并启动。
 
 ## 使用
 
